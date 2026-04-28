@@ -1,52 +1,27 @@
 """
 Train LILA-style EMG teleop model (see teleop_model.LilaTeleopModel).
 
-Stages (from proposal):
-  1 — Train FiLM action encoder + FiLM decoder on vision labels
-      (hand_state, hand_velocity, language_embedding). Loss: velocity MSE.
-      Encoder matches ``lila/src/models/film.py`` (language-conditioned latent).
-  2 — Freeze encoder & decoder; train EMG net to match encoder latent (teacher uses language).
-  3 — Freeze encoder only; fine-tune EMG + decoder toward velocity MSE (optional).
+Data: preprocessed/preprocessed.npz + preprocessed_meta.json from preprocessing.py
 
-Data: ``preprocessed_sessions/`` from the preprocessing pipeline (see ``preprocessing/run_pipeline.py``;
-core steps include ``preprocessing_kinematics.py`` after ``semg_windowing.py`` and ``language_preprocessing.py``). One subfolder per
-recording (``{gesture}_{session}/``) with ``hand_state.npy``, ``hand_velocity.npy``,
-``language.npy``, plus either ``emg_window.npy`` (raw windows) or ``emg_features.npy``
-(from ``preprocessing/extract_emg_features.py``), and root ``pca_joint_angles.joblib``.
-
-Stage 2/3 EMG input is selected by ``--emg-input`` (default: features). Stage 1 does not
-use EMG in the loss; stacked EMG tensors are still loaded for optional normalization.
-
-Split: per gesture, sessions sorted by numeric session id — first 4 → train, next → val,
-next → test; any sessions beyond the 6th are added to train. If a gesture has fewer than
-6 sessions, the split degrades (see ``split_train_val_test``).
-
-Use ``--only-gestures grasp`` (comma-separated) to keep only those gestures' sessions before
-splitting — e.g. six ``grasp_*`` sessions yield 4 train / 1 val / 1 test on that gesture alone
-(overfit / single-task experiments). PCA in ``preprocessed_sessions/`` is still the global fit.
-
-Use ``--single-session grasp_1`` to load **only** that folder and set **train = val = test** to
-that session (same windows for fit, validation metrics, and test — intentional overfit / sanity).
-
-Checkpoints and logs are written under ``<out-dir>/stage{N}[_tag]/run_<UTC-timestamp>/`` so
-each training run keeps its own ``metrics.csv``, ``training_loss.png`` (train/val curves),
-``best.pt``, and epoch checkpoints without overwriting previous runs.
+New additions over base train_teleop.py:
+  - GestureCenterLoss in Stage 1 (organizes latent space for Stage 2)
+  - EMG augmentation in Stage 2 (noise, amplitude, time shift, channel dropout)
+  - Training plots saved after each stage (loss curve, latent scatter, per-gesture error)
+  - gesture_id passed through dataset for center loss + plots
 """
 
 from __future__ import annotations
 
 import argparse
-import csv
 import json
 import random
-import re
 import sys
 import time
-import types
-from datetime import datetime, timezone
 from pathlib import Path
 
-import joblib
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
 import numpy as np
 import torch
 import torch.nn.functional as F
@@ -56,18 +31,12 @@ from torch.utils.data import DataLoader, Dataset
 from teleop_model import LilaTeleopModel
 
 ROOT = Path(__file__).resolve().parent
-DEFAULT_PREPROCESSED_DIR = ROOT / "preprocessed_sessions"
-PCA_NAME = "pca_joint_angles.joblib"
+DEFAULT_PREPROCESSED_DIR = ROOT / "preprocessed"
+NPZ_NAME  = "preprocessed.npz"
+META_NAME = "preprocessed_meta.json"
 
-# Must match ``GESTURES`` in ``preprocessing/language_preprocessing.py`` (used for ordering and parsing).
-GESTURES: tuple[str, ...] = (
-    "grasp",
-    "index_pick",
-    "press",
-    "single_finger",
-    "spray",
-)
 
+# ─── Seeding ──────────────────────────────────────────────────────────────────
 
 def set_seed(seed: int) -> None:
     random.seed(seed)
@@ -77,151 +46,92 @@ def set_seed(seed: int) -> None:
         torch.cuda.manual_seed_all(seed)
 
 
-def parse_session_stem(stem: str) -> tuple[str, int]:
-    m = re.match(r"^(.+)_(\d+)$", stem)
-    if not m:
-        raise ValueError(f"expected session folder name {{gesture}}_{{id}}, got {stem!r}")
-    g, sid = m.group(1), int(m.group(2))
-    if g not in GESTURES:
-        raise ValueError(f"unknown gesture {g!r} in {stem!r}; expected one of {GESTURES}")
-    return g, sid
+# ─── Session discovery helpers (used by normalize_semg_sessions.py) ──────────
 
+import re as _re
 
-def session_sort_key(path: Path) -> tuple[int, int]:
-    g, sid = parse_session_stem(path.name)
-    return (GESTURES.index(g), sid)
-
+GESTURES_ORDER = ("grasp", "index_pick", "press", "single_finger", "spray")
 
 def discover_session_dirs(sessions_root: Path) -> list[Path]:
-    return sorted(
-        [p for p in sessions_root.iterdir() if p.is_dir()],
-        key=session_sort_key,
-    )
+    """Return sorted list of subdirectories in sessions_root."""
+    return sorted(d for d in sessions_root.iterdir() if d.is_dir())
 
 
-def group_sessions_by_gesture(session_dirs: list[Path]) -> dict[str, list[tuple[int, Path]]]:
-    gmap: dict[str, list[tuple[int, Path]]] = {}
-    for p in session_dirs:
-        g, sid = parse_session_stem(p.name)
-        gmap.setdefault(g, []).append((sid, p))
-    return gmap
-
-
-def filter_session_dirs_by_gestures(session_dirs: list[Path], gestures: set[str]) -> list[Path]:
-    """Keep only folders whose stem parses to a gesture in ``gestures``; preserve sort order."""
-    out = [p for p in session_dirs if parse_session_stem(p.name)[0] in gestures]
-    return out
+def group_sessions_by_gesture(session_dirs: list[Path]) -> dict[str, list[Path]]:
+    """Group session dirs by gesture name parsed from folder stem (gesture_N)."""
+    from collections import defaultdict
+    groups: dict[str, list[Path]] = defaultdict(list)
+    for d in session_dirs:
+        m = _re.match(r"^(.+)_(\d+)$", d.name)
+        if m:
+            groups[m.group(1)].append(d)
+    return dict(groups)
 
 
 def split_train_val_test(
-    grouped: dict[str, list[tuple[int, Path]]],
+    grouped: dict[str, list[Path]],
+    val_fraction: float = 0.15,
+    test_fraction: float = 0.15,
+    seed: int = 0,
 ) -> tuple[set[str], set[str], set[str]]:
     """
-    Per gesture: sort by session id; assign 4 train, 1 val, 1 test when n >= 6;
-    further sessions go to train. Smaller counts use a shorter train/val/(test) tail.
+    Per-gesture stratified split into train/val/test by session folder name.
+    Returns three sets of stem strings.
     """
+    rng = np.random.default_rng(seed)
     train_stems: set[str] = set()
-    val_stems: set[str] = set()
-    test_stems: set[str] = set()
-    for g in sorted(grouped.keys()):
-        items = sorted(grouped[g], key=lambda x: x[0])
-        stems = [p.name for _, p in items]
-        n = len(stems)
-        if n >= 6:
-            train_stems.update(stems[:4])
-            val_stems.add(stems[4])
-            test_stems.add(stems[5])
-            train_stems.update(stems[6:])
-        elif n == 5:
-            train_stems.update(stems[:4])
-            val_stems.add(stems[4])
-        elif n == 4:
-            train_stems.update(stems[:3])
-            val_stems.add(stems[3])
-        elif n == 3:
-            train_stems.update(stems[:2])
-            val_stems.add(stems[2])
-        elif n == 2:
-            train_stems.add(stems[0])
-            val_stems.add(stems[1])
-        elif n == 1:
-            train_stems.add(stems[0])
-        else:
-            pass
-        if n < 6:
-            print(
-                f"Warning: gesture {g!r} has {n} session(s); fewer than 6 — "
-                f"using reduced train/val/test split (see code).",
-                file=sys.stderr,
-            )
+    val_stems:   set[str] = set()
+    test_stems:  set[str] = set()
+    for gesture, dirs in grouped.items():
+        stems = [d.name for d in sorted(dirs)]
+        rng.shuffle(stems)
+        n      = len(stems)
+        n_test = max(1, int(round(n * test_fraction)))
+        n_val  = max(1, int(round(n * val_fraction)))
+        test_stems.update(stems[:n_test])
+        val_stems.update(stems[n_test:n_test + n_val])
+        train_stems.update(stems[n_test + n_val:])
     return train_stems, val_stems, test_stems
 
 
-def load_stacked_sessions(
-    session_dirs: list[Path],
-    *,
-    emg_npy_name: str,
-) -> tuple[dict[str, np.ndarray], np.ndarray]:
-    """Load all session npy files; stack rows; return arrays + stem per row (object array).
+# ─── Meta ─────────────────────────────────────────────────────────────────────
 
-    ``emg_npy_name`` is ``emg_features.npy``.
-    Stacked EMG is always stored under key ``emg_window`` for the dataset / norm field name.
-    """
-    emg_chunks: list[np.ndarray] = []
-    hs_chunks: list[np.ndarray] = []
-    hv_chunks: list[np.ndarray] = []
-    lang_chunks: list[np.ndarray] = []
-    stems_per_row: list[str] = []
-
-    for p in session_dirs:
-        emg_p = p / emg_npy_name
-        hs_p = p / "hand_state.npy"
-        hv_p = p / "hand_velocity.npy"
-        lang_p = p / "language.npy"
-        for req in (emg_p, hs_p, hv_p, lang_p):
-            if not req.is_file():
-                raise FileNotFoundError(f"Missing {req}")
-        emg = np.load(emg_p)
-        hs = np.load(hs_p)
-        hv = np.load(hv_p)
-        lang1d = np.load(lang_p)
-        n = emg.shape[0]
-        if hs.shape[0] != n or hv.shape[0] != n:
-            raise ValueError(f"{p.name}: length mismatch emg {n}, hand_state {hs.shape[0]}, hand_velocity {hv.shape[0]}")
-        if emg.ndim == 3:
-            emg = emg.reshape(n, -1).astype(np.float32, copy=False)
-        else:
-            emg = emg.astype(np.float32, copy=False)
-        hs = hs.astype(np.float32, copy=False)
-        hv = hv.astype(np.float32, copy=False)
-        lang1d = lang1d.astype(np.float32, copy=False).reshape(-1)
-        lang_rep = np.broadcast_to(lang1d[np.newaxis, :], (n, lang1d.shape[0])).copy()
-        emg_chunks.append(emg)
-        hs_chunks.append(hs)
-        hv_chunks.append(hv)
-        lang_chunks.append(lang_rep)
-        stems_per_row.extend([p.name] * n)
-
-    arrays = {
-        "emg_window": np.concatenate(emg_chunks, axis=0),
-        "hand_state": np.concatenate(hs_chunks, axis=0),
-        "hand_velocity": np.concatenate(hv_chunks, axis=0),
-        "language_embedding": np.concatenate(lang_chunks, axis=0),
-    }
-    return arrays, np.array(stems_per_row, dtype=object)
+def load_meta(preprocessed_dir: Path) -> dict:
+    with (preprocessed_dir / META_NAME).open(encoding="utf-8") as f:
+        return json.load(f)
 
 
-def row_indices_for_stems(stem_per_row: np.ndarray, stems: set[str]) -> np.ndarray:
-    if not stems:
-        return np.array([], dtype=np.int64)
-    mask = np.isin(stem_per_row, list(stems))
-    return np.nonzero(mask)[0].astype(np.int64)
+# ─── Session-stratified split ─────────────────────────────────────────────────
 
+def recording_key(gesture_id: np.ndarray, session: np.ndarray, idx: int) -> int:
+    return int(gesture_id[idx]) * 10_000 + int(session[idx])
+
+
+def train_val_indices_by_recording(
+    gesture_id: np.ndarray,
+    session: np.ndarray,
+    val_fraction: float,
+    seed: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Hold out whole (gesture, session) groups so adjacent frames don't leak."""
+    n    = gesture_id.shape[0]
+    keys = np.array([recording_key(gesture_id, session, i) for i in range(n)], dtype=np.int64)
+    unique = np.unique(keys)
+    rng = np.random.default_rng(seed)
+    rng.shuffle(unique)
+    n_val    = max(1, int(round(len(unique) * val_fraction)))
+    val_keys = set(unique[:n_val].tolist())
+    mask_val = np.array([k in val_keys for k in keys], dtype=bool)
+    idx_all  = np.arange(n, dtype=np.int64)
+    return idx_all[~mask_val], idx_all[mask_val]
+
+
+# ─── Normalization ────────────────────────────────────────────────────────────
 
 class NormStats:
     def __init__(self, mean: torch.Tensor, std: torch.Tensor, names: tuple[str, ...]):
-        self.mean = mean
-        self.std = std
+        self.mean  = mean
+        self.std   = std
         self.names = names
 
     def to(self, device: torch.device) -> NormStats:
@@ -242,16 +152,18 @@ def compute_norm_stats(
 ) -> dict[str, NormStats]:
     out: dict[str, NormStats] = {}
     for name in fields:
-        arr = np.asarray(z[name][train_idx], dtype=np.float64)
+        arr  = np.asarray(z[name][train_idx], dtype=np.float64)
         mean = torch.from_numpy(arr.mean(axis=0)).float()
-        std = torch.from_numpy(arr.std(axis=0)).float()
-        std = torch.clamp(std, min=1e-6)
+        std  = torch.from_numpy(arr.std(axis=0)).float()
+        std  = torch.clamp(std, min=1e-6)
         out[name] = NormStats(mean, std, (name,))
     return out
 
 
+# ─── Dataset ──────────────────────────────────────────────────────────────────
+
 class TeleopNpzDataset(Dataset):
-    """Index into in-memory arrays built from ``preprocessed_sessions/*/`` (or any stacked dict with the same keys)."""
+    """Index into in-memory arrays from preprocessed.npz."""
 
     def __init__(
         self,
@@ -260,269 +172,107 @@ class TeleopNpzDataset(Dataset):
         norm: dict[str, NormStats] | None,
         device_for_norm: str = "cpu",
     ):
-        self.arrays = arrays
+        self.arrays  = arrays
         self.indices = indices if indices is not None else np.arange(arrays["hand_state"].shape[0])
-        self.norm = norm
-        self.dev = torch.device(device_for_norm)
+        self.norm    = norm
+        self.dev     = torch.device(device_for_norm)
 
     def __len__(self) -> int:
         return int(self.indices.shape[0])
 
-    def _norm_field(self, name: str, x: torch.Tensor) -> torch.Tensor:
+    def _norm(self, name: str, x: torch.Tensor) -> torch.Tensor:
         if self.norm is None or name not in self.norm:
             return x
         st = self.norm[name]
-        m = st.mean.to(self.dev)
-        s = st.std.to(self.dev)
-        return (x.to(self.dev) - m) / s
+        return (x.to(self.dev) - st.mean.to(self.dev)) / st.std.to(self.dev)
 
     def __getitem__(self, i: int) -> dict[str, torch.Tensor]:
         idx = int(self.indices[i])
-        emg = torch.from_numpy(self.arrays["emg_window"][idx].astype(np.float32, copy=False))
-        s = torch.from_numpy(self.arrays["hand_state"][idx].astype(np.float32, copy=False))
-        v = torch.from_numpy(self.arrays["hand_velocity"][idx].astype(np.float32, copy=False))
+        emg  = torch.from_numpy(self.arrays["emg_window"][idx].astype(np.float32, copy=False))
+        s    = torch.from_numpy(self.arrays["hand_state"][idx].astype(np.float32, copy=False))
+        v    = torch.from_numpy(self.arrays["hand_velocity"][idx].astype(np.float32, copy=False))
         lang = torch.from_numpy(self.arrays["language_embedding"][idx].astype(np.float32, copy=False))
-        emg = self._norm_field("emg_window", emg)
-        s = self._norm_field("hand_state", s)
-        v = self._norm_field("hand_velocity", v)
-        return {"emg_window": emg, "hand_state": s, "hand_velocity": v, "language_embedding": lang}
+        gid  = torch.tensor(int(self.arrays["gesture_id"][idx]), dtype=torch.long)
+        return {
+            "emg_window":         self._norm("emg_window", emg),
+            "hand_state":         self._norm("hand_state", s),
+            "hand_velocity":      self._norm("hand_velocity", v),
+            "language_embedding": lang,
+            "gesture_id":         gid,
+        }
 
 
 def collate(batch: list[dict[str, torch.Tensor]]) -> dict[str, torch.Tensor]:
-    keys = batch[0].keys()
-    return {k: torch.stack([b[k] for b in batch], dim=0) for k in keys}
+    return {k: torch.stack([b[k] for b in batch], dim=0) for k in batch[0]}
 
 
-def save_checkpoint(
-    path: Path,
-    model: LilaTeleopModel,
-    optimizer: torch.optim.Optimizer | None,
-    stage: int,
-    epoch: int,
-    meta_train: dict,
-    norm_state: dict | None,
-) -> None:
+# ─── EMG Augmentation ─────────────────────────────────────────────────────────
+
+def augment_emg(emg: torch.Tensor, train: bool = True) -> torch.Tensor:
+    """
+    EMG-specific augmentations (training only). emg: (B, 320) normalized.
+    1. Gaussian noise
+    2. Amplitude scaling [0.8, 1.2]
+    3. Time shift ±3 timesteps
+    4. Channel dropout (1 channel, p=0.3)
+    """
+    if not train:
+        return emg
+
+    B = emg.shape[0]
+    # Reshape to (B, 8, 40) for channel/time ops
+    e = emg.reshape(B, 8, 40).clone()
+
+    # Gaussian noise
+    e = e + 0.05 * torch.randn_like(e)
+
+    # Amplitude scaling
+    scale = 0.8 + 0.4 * torch.rand(B, 1, 1, device=e.device)
+    e = e * scale
+
+    # Time shift ±3 per sample
+    for i in range(B):
+        shift = torch.randint(-3, 4, (1,)).item()
+        e[i]  = torch.roll(e[i], int(shift), dims=-1)
+
+    # Channel dropout p=0.3
+    if torch.rand(1).item() < 0.3:
+        ch = torch.randint(0, 8, (B,))
+        for i in range(B):
+            e[i, ch[i], :] = 0.0
+
+    return e.reshape(B, 320)
+
+
+# ─── Checkpoint ───────────────────────────────────────────────────────────────
+
+def save_checkpoint(path: Path, model: LilaTeleopModel,
+                    optimizer: torch.optim.Optimizer | None,
+                    stage: int, epoch: int, meta_train: dict,
+                    norm_state: dict | None) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    payload = {
-        "model": model.state_dict(),
-        "optimizer": optimizer.state_dict() if optimizer is not None else None,
-        "stage": stage,
-        "epoch": epoch,
-        # JSON-safe only: avoids pathlib / Namespace pickles that break across Python versions.
-        "meta_train": _json_safe(meta_train),
-        "norm": norm_state,
-    }
-    torch.save(payload, path)
-
-
-def _install_pathlib_local_shim() -> None:
-    """
-    Checkpoints saved on Python 3.12+ may reference ``pathlib._local`` (not present on 3.11).
-    Map those names onto the stdlib ``pathlib`` module so ``torch.load`` can unpickle.
-    """
-    if sys.version_info >= (3, 12):
-        return
-    if "pathlib._local" in sys.modules:
-        return
-    import pathlib as pl
-
-    stub = types.ModuleType("pathlib._local")
-    for name in (
-        "PurePath",
-        "PurePosixPath",
-        "PureWindowsPath",
-        "Path",
-        "PosixPath",
-        "WindowsPath",
-    ):
-        if hasattr(pl, name):
-            setattr(stub, name, getattr(pl, name))
-    sys.modules["pathlib._local"] = stub
+    torch.save({
+        "model":      model.state_dict(),
+        "optimizer":  optimizer.state_dict() if optimizer else None,
+        "stage":      stage,
+        "epoch":      epoch,
+        "meta_train": meta_train,
+        "norm":       norm_state,
+    }, path)
 
 
 def load_model_checkpoint(path: Path, model: LilaTeleopModel) -> dict:
-    _install_pathlib_local_shim()
     ckpt = torch.load(path, map_location="cpu", weights_only=False)
     model.load_state_dict(ckpt["model"], strict=True)
     return ckpt
 
 
-def load_model_checkpoint_matching_shapes(path: Path, model: LilaTeleopModel) -> dict:
-    """
-    Load checkpoint tensors only when shapes match the current model (strict per-tensor).
-
-    Use when resuming stage 2/3 from stage 1: encoder/decoder load; ``emg.*`` is skipped
-    if ``emg_dim`` changed (e.g. raw windows vs feature vector).
-    """
-    _install_pathlib_local_shim()
-    ckpt = torch.load(path, map_location="cpu", weights_only=False)
-    src = ckpt["model"]
-    dst = model.state_dict()
-    to_load: dict[str, torch.Tensor] = {}
-    skipped: list[str] = []
-    for k, v in src.items():
-        if k not in dst:
-            skipped.append(f"{k} (not in model)")
-            continue
-        if dst[k].shape != v.shape:
-            skipped.append(f"{k}  checkpoint{tuple(v.shape)}  model{tuple(dst[k].shape)}")
-            continue
-        to_load[k] = v
-    not_in_ckpt = [k for k in dst if k not in src]
-    model.load_state_dict(to_load, strict=False)
-    if skipped:
-        print(
-            "Checkpoint load: skipped (shape or key mismatch):\n  "
-            + "\n  ".join(skipped[:12])
-            + (f"\n  ... and {len(skipped) - 12} more" if len(skipped) > 12 else ""),
-            flush=True,
-        )
-    if not_in_ckpt:
-        print(
-            f"Checkpoint load: {len(not_in_ckpt)} model key(s) absent from checkpoint (random init).",
-            flush=True,
-        )
-    return ckpt
+def freeze_module(m: nn.Module, frozen: bool) -> None:
+    for p in m.parameters():
+        p.requires_grad_(not frozen)
 
 
-def _json_safe(obj: object) -> object:
-    """Recursively make objects JSON-serializable (Path -> str, nested dicts/lists)."""
-    if isinstance(obj, Path):
-        return str(obj.resolve())
-    if isinstance(obj, dict):
-        return {str(k): _json_safe(v) for k, v in obj.items()}
-    if isinstance(obj, (list, tuple)):
-        return [_json_safe(x) for x in obj]
-    if isinstance(obj, (str, int, float, bool)) or obj is None:
-        return obj
-    return str(obj)
-
-
-def write_run_meta(
-    path: Path,
-    *,
-    args: argparse.Namespace,
-    device: torch.device,
-    synergy_dim: int,
-    train_n: int,
-    val_n: int,
-    test_n: int = 0,
-    train_sessions: list[str] | None = None,
-    val_sessions: list[str] | None = None,
-    test_sessions: list[str] | None = None,
-) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    payload = {
-        "started_at_utc": datetime.now(timezone.utc).isoformat(),
-        "stage": args.stage,
-        "device": str(device),
-        "torch_version": torch.__version__,
-        "cuda_available": torch.cuda.is_available(),
-        "cuda_device_count": torch.cuda.device_count() if torch.cuda.is_available() else 0,
-        "synergy_dim": synergy_dim,
-        "train_samples": train_n,
-        "val_samples": val_n,
-        "test_samples": test_n,
-        "train_sessions": train_sessions or [],
-        "val_sessions": val_sessions or [],
-        "test_sessions": test_sessions or [],
-        "epochs_planned": args.epochs,
-        "batch_size": args.batch_size,
-        "lr": args.lr,
-        "weight_decay": args.weight_decay,
-        "split_policy": "per_gesture_4_train_1_val_1_test_by_session_id",
-        "seed": args.seed,
-        "normalize": args.normalize,
-        "no_language": args.no_language,
-        "preprocessed_dir": str(args.preprocessed_dir.resolve()),
-        "out_dir": str(args.out_dir.resolve()),
-        "run_dir": str(path.parent.resolve()),
-        "full_args": _json_safe(vars(args)),
-    }
-    with path.open("w", encoding="utf-8") as f:
-        json.dump(payload, f, indent=2)
-        f.write("\n")
-
-
-def append_metrics_row(
-    path: Path,
-    *,
-    epoch: int,
-    train_loss: float,
-    val_loss: float,
-    lr: float,
-    best_val: float,
-    wall_sec: float,
-) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    new_file = not path.is_file()
-    with path.open("a", newline="", encoding="utf-8") as f:
-        w = csv.writer(f)
-        if new_file:
-            w.writerow(
-                ["epoch", "train_loss", "val_loss", "lr", "best_val", "wall_sec"]
-            )
-        w.writerow(
-            [
-                epoch,
-                f"{train_loss:.8f}",
-                f"{val_loss:.8f}",
-                f"{lr:.10g}",
-                f"{best_val:.8f}",
-                f"{wall_sec:.3f}",
-            ]
-        )
-
-
-def save_training_loss_plot(
-    metrics_csv: Path,
-    out_png: Path,
-    *,
-    stage: int,
-    tag: str = "",
-) -> bool:
-    """
-    Read ``metrics.csv`` and write a train/val loss vs epoch PNG. Returns True if written.
-    """
-    if not metrics_csv.is_file():
-        return False
-    epochs: list[int] = []
-    train_loss: list[float] = []
-    val_loss: list[float] = []
-    with metrics_csv.open(newline="", encoding="utf-8") as f:
-        r = csv.DictReader(f)
-        for row in r:
-            epochs.append(int(row["epoch"]))
-            train_loss.append(float(row["train_loss"]))
-            val_loss.append(float(row["val_loss"]))
-    if not epochs:
-        return False
-    try:
-        import matplotlib.pyplot as plt
-    except ImportError:
-        print(
-            "matplotlib not installed; skipping training_loss.png. Install: pip install matplotlib",
-            file=sys.stderr,
-        )
-        return False
-
-    fig, ax = plt.subplots(figsize=(7, 4))
-    ax.plot(epochs, train_loss, color="#1565c0", label="train", linewidth=1.8)
-    ax.plot(epochs, val_loss, color="#c62828", linestyle="--", label="val", linewidth=1.8, alpha=0.9)
-    ax.set_xlabel("epoch")
-    ax.set_ylabel("loss (MSE)")
-    title = f"Stage {stage} — train vs validation loss"
-    if tag:
-        title += f" ({tag})"
-    ax.set_title(title)
-    ax.grid(True, alpha=0.3)
-    ax.legend(loc="upper right")
-    fig.tight_layout()
-    out_png.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(out_png, dpi=150, bbox_inches="tight")
-    plt.close(fig)
-    return True
-
+# ─── Epoch runners ────────────────────────────────────────────────────────────
 
 def run_epoch_stage1(
     model: LilaTeleopModel,
@@ -530,31 +280,31 @@ def run_epoch_stage1(
     optimizer: torch.optim.Optimizer,
     device: torch.device,
     train: bool,
+    center_loss_weight: float = 0.1,
 ) -> float:
-    if train:
-        model.encoder.train()
-        model.decoder.train()
-    else:
-        model.encoder.eval()
-        model.decoder.eval()
-    total = 0.0
-    n = 0
+    model.encoder.train(train)
+    model.decoder.train(train)
+    model.center_loss.train(train)
+    total, n = 0.0, 0
     ctx = torch.enable_grad() if train else torch.no_grad()
     with ctx:
         for batch in loader:
-            s = batch["hand_state"].to(device)
-            v = batch["hand_velocity"].to(device)
+            s    = batch["hand_state"].to(device)
+            v    = batch["hand_velocity"].to(device)
             lang = batch["language_embedding"].to(device)
+            gid  = batch["gesture_id"].to(device)
             if train:
                 optimizer.zero_grad(set_to_none=True)
-            z = model.encode_action(s, v, lang)
+            z     = model.encode_action(s, v)
             v_hat = model.decode(s, z, lang)
-            loss = F.mse_loss(v_hat, v)
+            loss  = F.mse_loss(v_hat, v)
+            # Center loss: organize latent space by gesture
+            loss  = loss + center_loss_weight * model.gesture_center_loss(z, gid)
             if train:
                 loss.backward()
                 optimizer.step()
             total += float(loss.item()) * s.shape[0]
-            n += s.shape[0]
+            n     += s.shape[0]
     return total / max(n, 1)
 
 
@@ -568,27 +318,28 @@ def run_epoch_stage2(
     model.encoder.eval()
     model.decoder.eval()
     model.emg.train(train)
-    total = 0.0
-    n = 0
-    for batch in loader:
-        s = batch["hand_state"].to(device)
-        v = batch["hand_velocity"].to(device)
-        lang = batch["language_embedding"].to(device)
-        emg = batch["emg_window"].to(device)
-        with torch.no_grad():
-            z_star = model.encode_action(s, v, lang)
-        if train:
-            optimizer.zero_grad(set_to_none=True)
-            z_emg = model.emg_to_latent(emg)
-            loss = F.mse_loss(z_emg, z_star)
-            loss.backward()
-            optimizer.step()
-        else:
+    total, n = 0.0, 0
+    ctx = torch.enable_grad() if train else torch.no_grad()
+    with ctx:
+        for batch in loader:
+            s    = batch["hand_state"].to(device)
+            v    = batch["hand_velocity"].to(device)
+            emg  = batch["emg_window"].to(device)
+            lang = batch["language_embedding"].to(device)
+            # Augment EMG during training
+            emg_aug  = augment_emg(emg, train=train)
+            emg_lang = lang if model.emg.lang_proj is not None else None
             with torch.no_grad():
-                z_emg = model.emg_to_latent(emg)
-                loss = F.mse_loss(z_emg, z_star)
-        total += float(loss.item()) * s.shape[0]
-        n += s.shape[0]
+                z_star = model.encode_action(s, v)
+            if train:
+                optimizer.zero_grad(set_to_none=True)
+            z_emg = model.emg_to_latent(emg_aug, emg_lang)
+            loss  = F.mse_loss(z_emg, z_star)
+            if train:
+                loss.backward()
+                optimizer.step()
+            total += float(loss.item()) * s.shape[0]
+            n     += s.shape[0]
     return total / max(n, 1)
 
 
@@ -600,399 +351,394 @@ def run_epoch_stage3(
     train: bool,
 ) -> float:
     model.encoder.eval()
-    if train:
-        model.emg.train()
-        model.decoder.train()
-    else:
-        model.emg.eval()
-        model.decoder.eval()
-    total = 0.0
-    n = 0
+    model.emg.train(train)
+    model.decoder.train(train)
+    total, n = 0.0, 0
     ctx = torch.enable_grad() if train else torch.no_grad()
     with ctx:
         for batch in loader:
-            s = batch["hand_state"].to(device)
-            v = batch["hand_velocity"].to(device)
-            emg = batch["emg_window"].to(device)
+            s    = batch["hand_state"].to(device)
+            v    = batch["hand_velocity"].to(device)
+            emg  = batch["emg_window"].to(device)
             lang = batch["language_embedding"].to(device)
+            emg_aug  = augment_emg(emg, train=train)
+            emg_lang = lang if model.emg.lang_proj is not None else None
             if train:
                 optimizer.zero_grad(set_to_none=True)
-            z = model.emg_to_latent(emg)
+            z     = model.emg_to_latent(emg_aug, emg_lang)
             v_hat = model.decode(s, z, lang)
-            loss = F.mse_loss(v_hat, v)
+            loss  = F.mse_loss(v_hat, v)
             if train:
                 loss.backward()
                 optimizer.step()
             total += float(loss.item()) * s.shape[0]
-            n += s.shape[0]
+            n     += s.shape[0]
     return total / max(n, 1)
 
 
-def freeze_module(m: nn.Module, frozen: bool) -> None:
-    for p in m.parameters():
-        p.requires_grad_(not frozen)
+# ─── Plots ────────────────────────────────────────────────────────────────────
+
+GESTURE_COLORS = plt.cm.tab10(np.linspace(0, 0.5, 5))
 
 
-def build_model(args: argparse.Namespace, synergy_dim: int) -> LilaTeleopModel:
-    use_lang = not args.no_language
+def save_plots(train_losses: list[float], val_losses: list[float],
+               stage: int, run_dir: Path, model: LilaTeleopModel,
+               val_loader: DataLoader, device: torch.device,
+               gesture_names: list[str]) -> None:
+    plots_dir = run_dir / "plots"
+    plots_dir.mkdir(exist_ok=True)
+
+    # ── Loss curve ────────────────────────────────────────────────────────────
+    epochs = range(1, len(train_losses) + 1)
+    best_e = int(np.argmin(val_losses)) + 1
+    fig, ax = plt.subplots(figsize=(8, 4))
+    ax.plot(epochs, train_losses, label="Train", color="steelblue", linewidth=2)
+    ax.plot(epochs, val_losses,   label="Val",   color="darkorange", linewidth=2)
+    ax.axvline(best_e, color="green", linestyle="--", alpha=0.7,
+               label=f"Best epoch {best_e} (val={min(val_losses):.4f})")
+    ax.set_xlabel("Epoch"); ax.set_ylabel("MSE Loss")
+    ax.set_title({1: "Stage 1 — Autoencoder (E_a + D)",
+                  2: "Stage 2 — EMG Network (f_emg)",
+                  3: "Stage 3 — End-to-End Fine-tune"}[stage])
+    ax.legend(); ax.grid(True, alpha=0.3)
+    plt.tight_layout()
+    fig.savefig(plots_dir / "loss_curve.png", dpi=150); plt.close()
+    print(f"  Saved: {plots_dir / 'loss_curve.png'}")
+
+    # ── Latent scatter plots ──────────────────────────────────────────────────
+    model.encoder.eval()
+    if stage >= 2:
+        model.emg.eval()
+
+    enc_lats, emg_lats, gids = [], [], []
+    with torch.no_grad():
+        for batch in val_loader:
+            s    = batch["hand_state"].to(device)
+            v    = batch["hand_velocity"].to(device)
+            emg  = batch["emg_window"].to(device)
+            lang = batch["language_embedding"].to(device)
+            gid  = batch["gesture_id"].numpy()
+            enc_lats.append(model.encode_action(s, v).cpu().numpy())
+            gids.append(gid)
+            if stage >= 2:
+                emg_lang = lang if model.emg.lang_proj is not None else None
+                emg_lats.append(model.emg_to_latent(emg, emg_lang).cpu().numpy())
+
+    enc_lats = np.concatenate(enc_lats)
+    gids     = np.concatenate(gids)
+
+    # Encoder latent scatter
+    fig, ax = plt.subplots(figsize=(8, 6))
+    for i, name in enumerate(gesture_names):
+        mask = gids == i
+        if mask.sum() == 0: continue
+        ax.scatter(enc_lats[mask, 0], enc_lats[mask, 1],
+                   label=name, color=GESTURE_COLORS[i], alpha=0.4, s=8, linewidths=0)
+    ax.set_xlabel("Latent dim 1"); ax.set_ylabel("Latent dim 2")
+    ax.set_title("ActionEncoder E_a — 2D Latent Space (val set)")
+    ax.legend(markerscale=3, fontsize=9); ax.grid(True, alpha=0.2)
+    plt.tight_layout()
+    fig.savefig(plots_dir / "encoder_latent_space.png", dpi=150); plt.close()
+    print(f"  Saved: {plots_dir / 'encoder_latent_space.png'}")
+
+    if stage < 2 or not emg_lats:
+        return
+
+    emg_lats = np.concatenate(emg_lats)
+
+    # EMG vs encoder side-by-side
+    fig, axes = plt.subplots(1, 2, figsize=(14, 5))
+    for i, name in enumerate(gesture_names):
+        mask = gids == i
+        if mask.sum() == 0: continue
+        axes[0].scatter(enc_lats[mask, 0], enc_lats[mask, 1],
+                        color=GESTURE_COLORS[i], alpha=0.4, s=8, linewidths=0, label=name)
+        axes[1].scatter(emg_lats[mask, 0], emg_lats[mask, 1],
+                        color=GESTURE_COLORS[i], alpha=0.4, s=8, linewidths=0, label=name)
+    axes[0].set_title("E_a (encoder) — target latents")
+    axes[1].set_title("f_emg (EMG network) — predicted latents")
+    for ax in axes:
+        ax.set_xlabel("Latent dim 1"); ax.set_ylabel("Latent dim 2"); ax.grid(True, alpha=0.2)
+    axes[1].legend(markerscale=3, fontsize=8)
+    plt.suptitle("EMG Network Latent vs Encoder Target (val set, by gesture)")
+    plt.tight_layout()
+    fig.savefig(plots_dir / "emg_vs_encoder_latent.png", dpi=150); plt.close()
+    print(f"  Saved: {plots_dir / 'emg_vs_encoder_latent.png'}")
+
+    # Per-gesture latent error
+    errors = np.linalg.norm(emg_lats - enc_lats, axis=1)
+    means, stds, names = [], [], []
+    for i, name in enumerate(gesture_names):
+        mask = gids == i
+        if mask.sum() == 0: continue
+        means.append(errors[mask].mean())
+        stds.append(errors[mask].std())
+        names.append(name)
+    fig, ax = plt.subplots(figsize=(8, 4))
+    x = np.arange(len(names))
+    ax.bar(x, means, yerr=stds, capsize=5,
+           color=[GESTURE_COLORS[i] for i in range(len(names))], alpha=0.8, edgecolor="white")
+    ax.set_xticks(x); ax.set_xticklabels(names, rotation=20, ha="right", fontsize=9)
+    ax.set_ylabel("L2 distance (EMG latent vs encoder latent)")
+    ax.set_title("Per-Gesture Latent Matching Error")
+    ax.grid(True, alpha=0.3, axis="y"); plt.tight_layout()
+    fig.savefig(plots_dir / "per_gesture_latent_error.png", dpi=150); plt.close()
+    print(f"  Saved: {plots_dir / 'per_gesture_latent_error.png'}")
+
+    # Error distribution
+    fig, ax = plt.subplots(figsize=(7, 4))
+    ax.hist(errors, bins=50, color="steelblue", alpha=0.8, edgecolor="white")
+    ax.axvline(errors.mean(),   color="red",    linestyle="--", label=f"Mean={errors.mean():.4f}")
+    ax.axvline(np.median(errors), color="orange", linestyle="--", label=f"Median={np.median(errors):.4f}")
+    ax.set_xlabel("L2 distance"); ax.set_ylabel("Count")
+    ax.set_title("Distribution of EMG Latent Matching Error")
+    ax.legend(); ax.grid(True, alpha=0.3); plt.tight_layout()
+    fig.savefig(plots_dir / "latent_error_distribution.png", dpi=150); plt.close()
+    print(f"  Saved: {plots_dir / 'latent_error_distribution.png'}")
+
+
+# ─── Build model ──────────────────────────────────────────────────────────────
+
+def build_model(args: argparse.Namespace, synergy_dim: int,
+                n_gestures: int,
+                emg_use_language: bool = True) -> LilaTeleopModel:
     return LilaTeleopModel(
         synergy_dim=synergy_dim,
         latent_dim=args.latent_dim,
         emg_dim=args.emg_dim,
         language_dim=args.language_dim,
         hidden_dim=args.hidden_dim,
+        encoder_hidden_layers=args.encoder_layers,
         emg_hidden_layers=args.emg_layers,
-        encoder_use_language=use_lang,
-        decoder_use_language=use_lang,
+        decoder_film_layers=args.decoder_film_layers,
+        decoder_use_language=not args.no_language,
+        emg_use_language=emg_use_language,
+        n_gestures=n_gestures,
     )
 
+
+# ─── Main ─────────────────────────────────────────────────────────────────────
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Train LILA-style EMG teleop model.")
     parser.add_argument("--preprocessed-dir", type=Path, default=DEFAULT_PREPROCESSED_DIR)
-    parser.add_argument("--stage", type=int, choices=(1, 2, 3), default=1)
-    parser.add_argument("--resume", type=Path, default=None, help="Checkpoint to load (required after stage 1).")
-    parser.add_argument(
-        "--emg-input",
-        type=str,
-        choices=("window", "features"),
-        default="features",
-        help="Stack emg_window.npy (320-D raw) or emg_features.npy (48-D from preprocessing/extract_emg_features.py).",
-    )
-    parser.add_argument("--epochs", type=int, default=30)
-    parser.add_argument("--batch-size", type=int, default=512)
-    parser.add_argument("--lr", type=float, default=1e-3)
+    parser.add_argument("--stage",   type=int, choices=(1, 2, 3), default=1)
+    parser.add_argument("--resume",  type=Path, default=None,
+                        help="Checkpoint to load (required for stages 2 and 3).")
+    parser.add_argument("--epochs",       type=int,   default=100)
+    parser.add_argument("--batch-size",   type=int,   default=512)
+    parser.add_argument("--lr",           type=float, default=1e-3)
     parser.add_argument("--weight-decay", type=float, default=1e-4)
-    parser.add_argument("--seed", type=int, default=0)
-    parser.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
+    parser.add_argument("--val-fraction", type=float, default=0.15)
+    parser.add_argument("--seed",         type=int,   default=0)
+    parser.add_argument("--device", type=str,
+                        default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--num-workers", type=int, default=0)
-    parser.add_argument("--normalize", action=argparse.BooleanOptionalAction, default=True)
-    parser.add_argument("--out-dir", type=Path, default=ROOT / "checkpoints")
-    parser.add_argument("--tag", type=str, default="", help="Subfolder under out-dir.")
+    parser.add_argument("--normalize",   action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--out-dir",     type=Path, default=ROOT / "checkpoints")
+    parser.add_argument("--tag",         type=str, default="",
+                        help="Subfolder suffix under out-dir (e.g. 'run2').")
+    parser.add_argument("--center-loss-weight", type=float, default=0.1,
+                        help="Weight for GestureCenterLoss in Stage 1.")
+    parser.add_argument("--patience", type=int, default=20,
+                        help="Early stopping patience (epochs without val improvement).")
 
-    parser.add_argument("--latent-dim", type=int, default=2)
-    parser.add_argument(
-        "--emg-dim",
-        type=int,
-        default=48,
-        help="EMG MLP input size (default 48 for features; overridden by loaded data width).",
-    )
-    parser.add_argument("--language-dim", type=int, default=768)
-    parser.add_argument("--hidden-dim", type=int, default=256)
-    parser.add_argument(
-        "--encoder-layers",
-        type=int,
-        default=2,
-        help="Ignored (Lila FiLM encoder uses fixed depth); kept for CLI compatibility.",
-    )
-    parser.add_argument("--emg-layers", type=int, default=2)
-    parser.add_argument(
-        "--decoder-film-layers",
-        type=int,
-        default=2,
-        help="Ignored (Lila FiLM decoder uses a single FiLM block); kept for CLI compatibility.",
-    )
-    parser.add_argument(
-        "--no-language",
-        action="store_true",
-        help="Disable language FiLM on both encoder and decoder (baseline).",
-    )
-    parser.add_argument(
-        "--only-gestures",
-        type=str,
-        default="",
-        help=(
-            "Comma-separated gesture names to include (subset of known gestures), e.g. `grasp` "
-            "or `grasp,index_pick`. Other session folders are dropped before per-gesture split. "
-            "Six sessions of one gesture → 4 train / 1 val / 1 test on that gesture."
-        ),
-    )
-    parser.add_argument(
-        "--single-session",
-        type=str,
-        default="",
-        help=(
-            "Session folder stem under preprocessed_sessions, e.g. grasp_1. Only this session "
-            "is loaded; train, val, and test splits all use it (same data — overfit / debug). "
-            "Ignores per-gesture split; apply after --only-gestures if both are set."
-        ),
-    )
-
+    parser.add_argument("--latent-dim",         type=int, default=2)
+    parser.add_argument("--emg-dim",            type=int, default=320)
+    parser.add_argument("--language-dim",       type=int, default=768)
+    parser.add_argument("--hidden-dim",         type=int, default=256)
+    parser.add_argument("--encoder-layers",     type=int, default=2)
+    parser.add_argument("--emg-layers",         type=int, default=2)
+    parser.add_argument("--decoder-film-layers",type=int, default=2)
+    parser.add_argument("--no-language", action="store_true",
+                        help="Decoder without FiLM (ablation baseline).")
+    parser.add_argument("--no-emg-language", action="store_true",
+                        help="f_emg without language conditioning — forces EMG signal learning.")
     args = parser.parse_args()
     set_seed(args.seed)
 
-    pre = args.preprocessed_dir.resolve()
-    pca_path = pre / PCA_NAME
-    if not pca_path.is_file():
-        print(
-            f"Missing {pca_path}; run the full stack: python preprocessing/run_pipeline.py "
-            f"(or semg_windowing → language_preprocessing → preprocessing_kinematics).",
-            file=sys.stderr,
-        )
+    pre      = args.preprocessed_dir
+    npz_path = pre / NPZ_NAME
+    if not npz_path.is_file():
+        print(f"Missing {npz_path}; run preprocessing.py first.", file=sys.stderr)
         sys.exit(1)
 
-    pca = joblib.load(pca_path)
-    synergy_dim = int(pca.n_components_)
+    meta        = load_meta(pre)
+    synergy_dim = int(meta["n_synergy_components"])
+    n_gestures  = len(meta["gestures"])
+    gesture_names = meta["gestures"]
 
-    session_dirs = discover_session_dirs(pre)
-    if not session_dirs:
-        print(f"No session subfolders in {pre}", file=sys.stderr)
-        sys.exit(1)
+    print("Loading preprocessed.npz into RAM...", flush=True)
+    zfile  = np.load(npz_path)
+    arrays = {k: zfile[k] for k in zfile.files}
+    zfile.close()
+    print(f"  {arrays['hand_state'].shape[0]:,} samples, synergy_dim={synergy_dim}, "
+          f"n_gestures={n_gestures}")
 
-    only_list = [x.strip() for x in str(args.only_gestures).split(",") if x.strip()]
-    if only_list:
-        unknown = [g for g in only_list if g not in GESTURES]
-        if unknown:
-            print(
-                f"Unknown gesture(s) in --only-gestures: {unknown}. "
-                f"Use names from: {', '.join(GESTURES)}",
-                file=sys.stderr,
-            )
-            sys.exit(1)
-        allow = set(only_list)
-        before_n = len(session_dirs)
-        session_dirs = filter_session_dirs_by_gestures(session_dirs, allow)
-        if not session_dirs:
-            print(f"No sessions left after --only-gestures filter {sorted(allow)!r}.", file=sys.stderr)
-            sys.exit(1)
-        print(
-            f"Filtered {before_n} → {len(session_dirs)} session(s) (--only-gestures {sorted(allow)!r}): "
-            f"{[p.name for p in session_dirs]}",
-            flush=True,
-        )
+    gid  = np.asarray(arrays["gesture_id"])
+    sess = np.asarray(arrays["session"])
+    train_idx, val_idx = train_val_indices_by_recording(
+        gid, sess, args.val_fraction, args.seed)
+    print(f"  Train: {len(train_idx):,} | Val: {len(val_idx):,}")
 
-    single = str(args.single_session).strip()
-    if single:
-        parse_session_stem(single)
-        names = {p.name for p in session_dirs}
-        if single not in names:
-            print(
-                f"--single-session {single!r} not found among session folders. "
-                f"Available: {sorted(names)}",
-                file=sys.stderr,
-            )
-            sys.exit(1)
-        session_dirs = [p for p in session_dirs if p.name == single]
-        train_stems = val_stems = test_stems = {single}
-        print(
-            f"Single-session overfit: train = val = test = {single!r} (only this folder is loaded).",
-            flush=True,
-        )
-    else:
-        grouped = group_sessions_by_gesture(session_dirs)
-        train_stems, val_stems, test_stems = split_train_val_test(grouped)
-
-    emg_npy_name = "emg_features.npy" if args.emg_input == "features" else "emg_window.npy"
-    print(f"Loading session .npy files and stacking (EMG: {emg_npy_name})...", flush=True)
-    arrays, stem_per_row = load_stacked_sessions(session_dirs, emg_npy_name=emg_npy_name)
-
-    emg_flat_dim = int(arrays["emg_window"].shape[1])
-    args.emg_dim = emg_flat_dim
-    lang_dim_data = int(arrays["language_embedding"].shape[1])
-    print(f"EMG input dimension (data): {emg_flat_dim}", flush=True)
-    if args.language_dim != lang_dim_data:
-        print(
-            f"Warning: --language-dim {args.language_dim} != data language width {lang_dim_data}",
-            file=sys.stderr,
-        )
-
-    train_idx = row_indices_for_stems(stem_per_row, train_stems)
-    val_idx = row_indices_for_stems(stem_per_row, val_stems)
-    test_idx = row_indices_for_stems(stem_per_row, test_stems)
-
-    if val_idx.shape[0] == 0:
-        print("Warning: validation set is empty.", file=sys.stderr)
-    if train_idx.shape[0] == 0:
-        print("No training samples; check session split and data.", file=sys.stderr)
-        sys.exit(1)
-
-    norm_fields = ("emg_window", "hand_state", "hand_velocity")
-    norm_stats: dict[str, NormStats] | None = None
+    norm_stats = None
     if args.normalize:
-        raw_stats = compute_norm_stats(arrays, train_idx, norm_fields)
-        norm_stats = raw_stats
+        norm_stats = compute_norm_stats(
+            arrays, train_idx, ("emg_window", "hand_state", "hand_velocity"))
 
-    train_ds = TeleopNpzDataset(arrays, train_idx, norm_stats, device_for_norm="cpu")
-    val_ds = TeleopNpzDataset(arrays, val_idx, norm_stats, device_for_norm="cpu")
+    train_ds = TeleopNpzDataset(arrays, train_idx, norm_stats)
+    val_ds   = TeleopNpzDataset(arrays, val_idx,   norm_stats)
 
-    train_loader = DataLoader(
-        train_ds,
-        batch_size=args.batch_size,
-        shuffle=True,
-        num_workers=args.num_workers,
-        collate_fn=collate,
-        pin_memory=args.device.startswith("cuda"),
-    )
-    val_loader = DataLoader(
-        val_ds,
-        batch_size=args.batch_size,
-        shuffle=False,
-        num_workers=args.num_workers,
-        collate_fn=collate,
-        pin_memory=args.device.startswith("cuda"),
-    )
-
-    test_loader: DataLoader | None = None
-    if test_idx.shape[0] > 0:
-        test_ds = TeleopNpzDataset(arrays, test_idx, norm_stats, device_for_norm="cpu")
-        test_loader = DataLoader(
-            test_ds,
-            batch_size=args.batch_size,
-            shuffle=False,
-            num_workers=args.num_workers,
-            collate_fn=collate,
-            pin_memory=args.device.startswith("cuda"),
-        )
+    loader_kw = dict(batch_size=args.batch_size, num_workers=args.num_workers,
+                     collate_fn=collate, pin_memory=args.device.startswith("cuda"))
+    train_loader = DataLoader(train_ds, shuffle=True,  **loader_kw)
+    val_loader   = DataLoader(val_ds,   shuffle=False, **loader_kw)
 
     device = torch.device(args.device)
-    model = build_model(args, synergy_dim).to(device)
 
+    # For stages 2/3 resuming from a checkpoint, read saved args so architecture matches
+    emg_use_language = not args.no_emg_language
+    if args.stage >= 2 and args.resume is not None and args.resume.is_file():
+        saved = torch.load(args.resume, map_location="cpu", weights_only=False)
+        saved_args = saved.get("meta_train", {}).get("args", {})
+        # If resuming from stage 1, emg_use_language comes from current CLI args
+        # If resuming from stage 2, respect what was saved
+        if saved.get("stage", 1) >= 2:
+            emg_use_language = not saved_args.get("no_emg_language", False)
+            if emg_use_language != (not args.no_emg_language):
+                print(f"  Note: overriding --no-emg-language to match checkpoint "
+                      f"(emg_use_language={emg_use_language})")
+
+    model = build_model(args, synergy_dim, n_gestures,
+                        emg_use_language=emg_use_language).to(device)
+
+    # Load checkpoint for stages 2/3
     if args.stage >= 2:
         if args.resume is None or not args.resume.is_file():
-            print("Stage 2/3 requires --resume PATH to a checkpoint from the previous stage.", file=sys.stderr)
+            print("Stage 2/3 requires --resume PATH to a stage 1/2 checkpoint.",
+                  file=sys.stderr)
             sys.exit(1)
-        ckpt_prev = load_model_checkpoint_matching_shapes(args.resume, model)
-        print(
-            f"Loaded weights from {args.resume} "
-            f"(saved stage {ckpt_prev.get('stage')}, epoch {ckpt_prev.get('epoch')})"
-        )
+        ckpt = torch.load(args.resume, map_location="cpu", weights_only=False)
+        ckpt_stage = ckpt.get("stage", 1)
+
+        if ckpt_stage < 2:
+            # Stage 1 -> Stage 2: EMG network was never trained, load everything else
+            state = {k: v for k, v in ckpt["model"].items()
+                     if not k.startswith("emg.")}
+            missing, unexpected = model.load_state_dict(state, strict=False)
+            emg_missing = [k for k in missing if k.startswith("emg.")]
+            other_missing = [k for k in missing if not k.startswith("emg.")]
+            print(f"  Skipped emg.* weights (not trained in stage 1): "
+                  f"{len(emg_missing)} keys")
+            if other_missing:
+                print(f"  Warning: missing non-emg keys: {other_missing}")
+        else:
+            # Stage 2 -> Stage 3: architecture must match exactly
+            model.load_state_dict(ckpt["model"], strict=True)
+
+        print(f"Loaded weights from {args.resume} "
+              f"(stage {ckpt_stage}, epoch {ckpt.get('epoch')})")
     elif args.resume is not None and args.resume.is_file():
-        ckpt_prev = load_model_checkpoint(args.resume, model)
-        print(f"Warm start from {args.resume} (epoch {ckpt_prev.get('epoch')})")
+        ckpt = torch.load(args.resume, map_location="cpu", weights_only=False)
+        model.load_state_dict(ckpt["model"], strict=False)
+        print(f"Warm start from {args.resume}")
 
-    if args.stage == 2:
-        freeze_module(model.encoder, True)
-        freeze_module(model.decoder, True)
-        freeze_module(model.emg, False)
+    # Freeze / unfreeze per stage
+    if args.stage == 1:
+        freeze_module(model.encoder,      False)
+        freeze_module(model.decoder,      False)
+        freeze_module(model.emg,          False)
+        freeze_module(model.center_loss,  False)
+        params = (list(model.encoder.parameters()) +
+                  list(model.decoder.parameters()) +
+                  list(model.center_loss.parameters()))
+        lr = args.lr
+    elif args.stage == 2:
+        freeze_module(model.encoder,     True)
+        freeze_module(model.decoder,     True)
+        freeze_module(model.emg,         False)
+        freeze_module(model.center_loss, True)
         params = list(model.emg.parameters())
-    elif args.stage == 3:
-        freeze_module(model.encoder, True)
-        freeze_module(model.decoder, False)
-        freeze_module(model.emg, False)
+        lr = args.lr
+    else:  # stage 3
+        freeze_module(model.encoder,     True)
+        freeze_module(model.decoder,     False)
+        freeze_module(model.emg,         False)
+        freeze_module(model.center_loss, True)
         params = list(model.emg.parameters()) + list(model.decoder.parameters())
-    else:
-        freeze_module(model.encoder, False)
-        freeze_module(model.decoder, False)
-        freeze_module(model.emg, False)
-        params = list(model.encoder.parameters()) + list(model.decoder.parameters())
+        lr = args.lr * 0.1   # conservative for fine-tune
 
-    optimizer = torch.optim.Adam(params, lr=args.lr, weight_decay=args.weight_decay)
+    optimizer = torch.optim.AdamW(params, lr=lr, weight_decay=args.weight_decay)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.epochs)
 
-    stage_base = args.out_dir / (f"stage{args.stage}" + (f"_{args.tag}" if args.tag else ""))
-    stage_base.mkdir(parents=True, exist_ok=True)
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
-    run_dir = stage_base / f"run_{stamp}"
-    run_dir.mkdir(parents=False, exist_ok=False)
+    tag     = f"_{args.tag}" if args.tag else ""
+    run_dir = args.out_dir / f"stage{args.stage}{tag}"
+    run_dir.mkdir(parents=True, exist_ok=True)
 
-    write_run_meta(
-        run_dir / "run_meta.json",
-        args=args,
-        device=device,
-        synergy_dim=synergy_dim,
-        train_n=int(train_idx.shape[0]),
-        val_n=int(val_idx.shape[0]),
-        test_n=int(test_idx.shape[0]),
-        train_sessions=sorted(train_stems),
-        val_sessions=sorted(val_stems),
-        test_sessions=sorted(test_stems),
-    )
-    print(f"Run directory (logs + checkpoints): {run_dir}", flush=True)
-    print(f"Logging metrics to {run_dir / 'metrics.csv'}", flush=True)
-
+    norm_state = {k: v.state_dict() for k, v in norm_stats.items()} if norm_stats else None
     meta_train = {
-        "synergy_dim": synergy_dim,
-        "stage": args.stage,
-        "preprocessed_dir": str(pre),
+        "synergy_dim": synergy_dim, "stage": args.stage,
         "train_samples": int(train_idx.shape[0]),
-        "val_samples": int(val_idx.shape[0]),
-        "test_samples": int(test_idx.shape[0]),
-        "train_sessions": sorted(train_stems),
-        "val_sessions": sorted(val_stems),
-        "test_sessions": sorted(test_stems),
-        "normalize": args.normalize,
-        "no_language": args.no_language,
+        "val_samples":   int(val_idx.shape[0]),
         "args": vars(args),
     }
-    norm_state = {k: v.state_dict() for k, v in norm_stats.items()} if norm_stats else None
 
-    best_val = float("inf")
+    best_val      = float("inf")
+    patience_ctr  = 0
+    train_losses: list[float] = []
+    val_losses:   list[float] = []
     t0 = time.perf_counter()
+
+    print(f"\nTraining Stage {args.stage} for up to {args.epochs} epochs "
+          f"(patience={args.patience})...\n")
 
     for epoch in range(1, args.epochs + 1):
         if args.stage == 1:
-            tr = run_epoch_stage1(model, train_loader, optimizer, device, train=True)
-            va = run_epoch_stage1(model, val_loader, optimizer, device, train=False)
+            tr = run_epoch_stage1(model, train_loader, optimizer, device,
+                                  train=True, center_loss_weight=args.center_loss_weight)
+            va = run_epoch_stage1(model, val_loader,   optimizer, device,
+                                  train=False, center_loss_weight=args.center_loss_weight)
         elif args.stage == 2:
             tr = run_epoch_stage2(model, train_loader, optimizer, device, train=True)
-            va = run_epoch_stage2(model, val_loader, optimizer, device, train=False)
+            va = run_epoch_stage2(model, val_loader,   optimizer, device, train=False)
         else:
             tr = run_epoch_stage3(model, train_loader, optimizer, device, train=True)
-            va = run_epoch_stage3(model, val_loader, optimizer, device, train=False)
+            va = run_epoch_stage3(model, val_loader,   optimizer, device, train=False)
 
-        print(f"epoch {epoch:03d}  train {tr:.6f}  val {va:.6f}")
+        scheduler.step()
+        train_losses.append(tr)
+        val_losses.append(va)
 
-        ckpt_path = run_dir / f"epoch_{epoch:03d}.pt"
-        save_checkpoint(ckpt_path, model, optimizer, args.stage, epoch, meta_train, norm_state)
+        is_best = va < best_val
+        marker  = " ← best" if is_best else ""
+        print(f"epoch {epoch:03d}  train {tr:.6f}  val {va:.6f}{marker}")
 
-        if va < best_val:
-            best_val = va
-            save_checkpoint(run_dir / "best.pt", model, optimizer, args.stage, epoch, meta_train, norm_state)
+        if is_best:
+            best_val     = va
+            patience_ctr = 0
+            save_checkpoint(run_dir / "best.pt", model, optimizer,
+                            args.stage, epoch, meta_train, norm_state)
+        else:
+            patience_ctr += 1
 
-        lr_now = optimizer.param_groups[0]["lr"]
-        wall_sec = time.perf_counter() - t0
-        append_metrics_row(
-            run_dir / "metrics.csv",
-            epoch=epoch,
-            train_loss=tr,
-            val_loss=va,
-            lr=lr_now,
-            best_val=best_val,
-            wall_sec=wall_sec,
-        )
+        # Save every epoch (matches Kaiwenu's original behaviour)
+        save_checkpoint(run_dir / f"epoch_{epoch:03d}.pt", model, optimizer,
+                        args.stage, epoch, meta_train, norm_state)
+
+        if patience_ctr >= args.patience:
+            print(f"\nEarly stopping at epoch {epoch} "
+                  f"(no improvement for {args.patience} epochs).")
+            break
 
     dt = time.perf_counter() - t0
+    print(f"\nDone stage {args.stage} in {dt:.1f}s. "
+          f"Best val loss {best_val:.6f}. Artifacts in {run_dir}")
 
-    test_loss: float | None = None
-    best_path = run_dir / "best.pt"
-    if test_loader is not None and best_path.is_file():
-        load_model_checkpoint(best_path, model)
-        if args.stage == 1:
-            test_loss = run_epoch_stage1(model, test_loader, optimizer, device, train=False)
-        elif args.stage == 2:
-            test_loss = run_epoch_stage2(model, test_loader, optimizer, device, train=False)
-        else:
-            test_loss = run_epoch_stage3(model, test_loader, optimizer, device, train=False)
-        print(f"Test loss (best val checkpoint): {test_loss:.6f}", flush=True)
-    elif test_loader is None:
-        print("Test set empty — skipping test evaluation.", flush=True)
-
-    summary = {
-        "finished_at_utc": datetime.now(timezone.utc).isoformat(),
-        "stage": args.stage,
-        "epochs_run": args.epochs,
-        "best_val_loss": best_val,
-        "test_loss": test_loss,
-        "test_samples": int(test_idx.shape[0]),
-        "wall_sec_total": round(dt, 3),
-        "run_dir": str(run_dir.resolve()),
-    }
-    with (run_dir / "run_summary.json").open("w", encoding="utf-8") as f:
-        json.dump(summary, f, indent=2)
-        f.write("\n")
-
-    plot_path = run_dir / "training_loss.png"
-    if save_training_loss_plot(
-        run_dir / "metrics.csv",
-        plot_path,
-        stage=args.stage,
-        tag=args.tag or "",
-    ):
-        print(f"Wrote loss plot {plot_path}", flush=True)
-
-    test_msg = f"  test {test_loss:.6f}" if test_loss is not None else ""
-    print(
-        f"Done stage {args.stage} in {dt:.1f}s. Best val loss {best_val:.6f}.{test_msg} Artifacts in {run_dir}"
-    )
+    # ── Plots ─────────────────────────────────────────────────────────────────
+    print("\nGenerating plots...")
+    load_model_checkpoint(run_dir / "best.pt", model)
+    save_plots(train_losses, val_losses, args.stage, run_dir,
+               model, val_loader, device, gesture_names)
 
 
 if __name__ == "__main__":
